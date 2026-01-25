@@ -1,0 +1,3 @@
+%{
+  "zoi": {:hex, :zoi, "0.16.1", "9b43fe1a393ed3a5e4ad21d676590f02f6ffd1b2e2caa4678c4d9d25903c1c28", [:mix], [{:decimal, "~> 2.0", [hex: :decimal, repo: "hexpm", optional: true]}, {:phoenix_html, "~> 2.14.2 or ~> 3.0 or ~> 4.1", [hex: :phoenix_html, repo: "hexpm", optional: true]}], "hexpm", "689abb0d11cc006e88fc715fdf641a9674acfe0d2b712ed3522af48d900ce867"},
+}
