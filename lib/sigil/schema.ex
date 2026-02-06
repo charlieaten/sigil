@@ -22,7 +22,14 @@ defmodule Sigil.Schema do
       |> Enum.reverse()
 
     schema_map = if(fields != [], do: {:%{}, [], fields}, else: block)
-    schema = quote do: Zoi.struct(__MODULE__, unquote(schema_map), coerce: true, strict: true)
+
+    schema =
+      quote do
+        Zoi.struct(__MODULE__, unquote(schema_map),
+          coerce: true,
+          unrecognized_keys: :error
+        )
+      end
 
     quote do
       unquote_splicing(modules |> Enum.map(&define_schema_module/1))
