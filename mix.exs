@@ -21,7 +21,8 @@ defmodule Sigil.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
-      {:zoi, "~> 0.17"}
+      {:zoi, "~> 0.17"},
+      {:spark, "~> 2.4"}
     ]
   end
 end
