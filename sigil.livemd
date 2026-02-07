@@ -1,0 +1,58 @@
+# Sigil
+
+## Section
+
+Key capabilities:
+
+* Spark-based DSL with `schema`/`field` macros.
+* Compact scalar types like `field :name, :string`.
+* `allow_nil` makes a field nullable and optional (missing key is OK).
+* `refine` accepts a Zoi function capture to tighten the schema.
+* Nested modules resolve relative to the parent (`Image`, `Metadata`, etc.).
+* Nested `:map` schemas with `unrecognized_keys` and `coerce` options.
+
+```elixir
+defmodule User do
+  use Sigil.Schema
+
+  schema do
+    field :name, :string, refine: &Zoi.min(&1, 2)
+    field :age, :integer
+    field :nickname, :string, allow_nil: true
+
+    field :image, Image do
+      field :url, URL do
+        field :scheme, :string, allow_nil: true
+        field :host, :string
+      end
+    end
+
+    field :meta, :map do
+      unrecognized_keys :error
+      
+      field :source, :string
+      field :rating, :integer, allow_nil: true
+    end
+  end
+end
+
+defmodule Person do
+  use Sigil.Schema
+
+  schema do
+    field :name, :string
+    field :age, :integer
+  end
+end
+```
+
+```elixir
+data = %{
+  "name" => "John Doe",
+  "age" => 12,
+  "image" => %{"url" =>  %{"host" => "host"}},
+  "meta" => %{"source" => "news"}
+}
+
+Sigil.parse!(User.schema(), data)
+```
