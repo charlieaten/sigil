@@ -122,7 +122,8 @@ defmodule SigilTest do
           url: "https://example.com/image.jpg",
           blurhash: "L6PZfSi_.AyE_3t7t7R**0o#DgR4",
           metadata: %{size: "invalid"}
-        }
+        },
+        meta_map: %{source: "news"}
       }
 
       error =
