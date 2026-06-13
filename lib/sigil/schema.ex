@@ -1,4 +1,14 @@
 defmodule Sigil.Schema do
+  defmacro type_spec(schema_ast) do
+    schema =
+      case schema_ast do
+        {:@, _, [{attr, _, _}]} -> Module.get_attribute(__CALLER__.module, attr)
+        _ -> Code.eval_quoted(schema_ast, [], __CALLER__) |> elem(0)
+      end
+
+    Zoi.type_spec(schema)
+  end
+
   defmodule Field do
     @moduledoc false
     defstruct [
@@ -13,6 +23,16 @@ defmodule Sigil.Schema do
     ]
   end
 
+  defmodule Refine do
+    @moduledoc false
+
+    defmacro refine(value) do
+      quote do
+        {:refine, {:__sigil_refine__, unquote(value)}}
+      end
+    end
+  end
+
   defmodule Dsl do
     @moduledoc false
 
@@ -23,6 +43,7 @@ defmodule Sigil.Schema do
       target: Sigil.Schema.Field,
       recursive_as: :fields,
       entities: [fields: []],
+      imports: [Sigil.Schema.Refine],
       schema: [
         name: [type: :atom, required: true, doc: "Field name"],
         schema: [type: :any, required: true, doc: "Zoi schema or nested module"],
@@ -67,11 +88,24 @@ defmodule Sigil.Schema do
 
       schema_base_raw_ast =
         quote do
-          Zoi.struct(__MODULE__, unquote(schema_map_ast),
+          Zoi.struct(unquote(module), unquote(schema_map_ast),
             coerce: true,
             unrecognized_keys: :error
           )
         end
+
+      schema_for_types_ast =
+        quote do
+          Sigil.Schema.apply_field_options_for_types(
+            unquote(schema_base_raw_ast),
+            unquote(Macro.escape(opts_map))
+          )
+        end
+
+      schema_for_types_ast = strip_schema_calls(schema_for_types_ast)
+
+      {schema_for_types, _} = Code.eval_quoted(schema_for_types_ast, [], __ENV__)
+      typespec_ast = Zoi.type_spec(schema_for_types)
 
       quoted =
         quote do
@@ -79,11 +113,11 @@ defmodule Sigil.Schema do
           @schema_base_raw unquote(schema_base_raw_ast)
           @schema_opts unquote(Macro.escape(opts_map))
           @schema_base Sigil.Schema.apply_allow_nil(@schema_base_raw, @schema_opts)
-
           def schema do
             Sigil.Schema.apply_field_options(@schema_base_raw, @schema_opts)
           end
 
+          @type t :: unquote(typespec_ast)
           @enforce_keys Zoi.Struct.enforce_keys(@schema_base)
           defstruct Zoi.Struct.struct_fields(@schema_base)
         end
@@ -126,6 +160,7 @@ defmodule Sigil.Schema do
 
                 map_opts = nested_opts_ast(field)
                 map_ast = quote(do: Zoi.map(unquote(nested_schema_map), unquote(map_opts)))
+
                 opts_map =
                   Map.put(
                     opts_map,
@@ -154,25 +189,44 @@ defmodule Sigil.Schema do
 
                 struct_opts = nested_opts_ast(field)
 
+                schema_base_raw_ast =
+                  quote do
+                    Zoi.struct(
+                      unquote(schema_module),
+                      unquote(nested_schema_map),
+                      unquote(struct_opts)
+                    )
+                  end
+
+                schema_for_types_ast =
+                  quote do
+                    Sigil.Schema.apply_field_options_for_types(
+                      unquote(schema_base_raw_ast),
+                      unquote(Macro.escape(nested_opts_map))
+                    )
+                  end
+
+                schema_for_types_ast = strip_schema_calls(schema_for_types_ast)
+
+                {nested_schema_for_types, _} =
+                  Code.eval_quoted(schema_for_types_ast, [], __ENV__)
+
+                nested_typespec_ast = Zoi.type_spec(nested_schema_for_types)
+
                 module_def =
                   quote do
                     defmodule unquote(schema_module) do
-                      @schema_base_raw Zoi.struct(
-                                         __MODULE__,
-                                         unquote(nested_schema_map),
-                                         unquote(struct_opts)
-                                       )
-
+                      @schema_base_raw unquote(schema_base_raw_ast)
                       @schema_opts unquote(Macro.escape(nested_opts_map))
                       @schema_base Sigil.Schema.apply_allow_nil(
                                      @schema_base_raw,
                                      @schema_opts
                                    )
-
                       def schema do
                         Sigil.Schema.apply_field_options(@schema_base_raw, @schema_opts)
                       end
 
+                      @type t :: unquote(nested_typespec_ast)
                       @enforce_keys Zoi.Struct.enforce_keys(@schema_base)
                       defstruct Zoi.Struct.struct_fields(@schema_base)
                     end
@@ -204,6 +258,10 @@ defmodule Sigil.Schema do
 
     defp normalize_refine(%{refine: nil}, _module), do: nil
 
+    defp normalize_refine(%{refine: refinements} = field, module) when is_list(refinements) do
+      normalize_refinements(refinements, field, module)
+    end
+
     defp normalize_refine(%{refine: fun}, _module) when is_function(fun, 1), do: fun
 
     defp normalize_refine(%{refine: {fun, args}} = field, module)
@@ -211,11 +269,16 @@ defmodule Sigil.Schema do
       normalize_refinements([{fun, args}], field, module)
     end
 
-    defp normalize_refine(%{refine: refinements} = field, module) when is_list(refinements) do
-      normalize_refinements(refinements, field, module)
-    end
+    defp normalize_refine(%{refine: {:__sigil_refine__, quoted}} = field, module) do
+      case quoted_refine_to_mfa(quoted, field, module) do
+        {mod, fun, args} ->
+          validate_refine!(fun, args, field, module)
+          {mod, fun, args}
 
-    defp normalize_refine(_field, _module), do: nil
+        nil ->
+          nil
+      end
+    end
 
     defp nested_opts_ast(field) do
       opts =
@@ -244,13 +307,17 @@ defmodule Sigil.Schema do
 
     defp normalize_refinements(refinements, field, module) do
       Enum.map(refinements, fn
+        {mod, fun, args} when is_atom(mod) and is_atom(fun) and is_list(args) ->
+          validate_refine!(fun, args, field, module)
+          {mod, fun, args}
+
         {fun, args} when is_atom(fun) and is_list(args) ->
           validate_refine!(fun, args, field, module)
-          {fun, args}
+          {Zoi, fun, args}
 
         {fun, arg} when is_atom(fun) ->
           validate_refine!(fun, [arg], field, module)
-          {fun, [arg]}
+          {Zoi, fun, [arg]}
 
         other ->
           raise Spark.Error.DslError,
@@ -261,6 +328,43 @@ defmodule Sigil.Schema do
             location: refine_location(field)
       end)
     end
+
+    defp quoted_refine_to_mfa(
+           {:&, _, [{{:., _, [module_ast, fun]}, _, args}]},
+           field,
+           module
+         )
+         when is_atom(fun) and is_list(args) do
+      case args do
+        [{:&, _, [1]} | rest] ->
+          mod = expand_refine_module(module_ast, module)
+
+          if mod != Zoi do
+            raise Spark.Error.DslError,
+              module: module,
+              message: "refine must refer to Zoi functions, got #{inspect(mod)}",
+              path: [:schema, field.name, :refine],
+              location: refine_location(field)
+          end
+
+          {mod, fun, rest}
+
+        _ ->
+          raise Spark.Error.DslError,
+            module: module,
+            message: "refine must be a capture like &Zoi.fun(&1, ...)",
+            path: [:schema, field.name, :refine],
+            location: refine_location(field)
+      end
+    end
+
+    defp quoted_refine_to_mfa(_other, _field, _module), do: nil
+
+    defp expand_refine_module({:__aliases__, _, parts}, _module) do
+      Module.concat(parts)
+    end
+
+    defp expand_refine_module(module, _module) when is_atom(module), do: module
 
     defp validate_refine!(fun, args, field, module) do
       unless function_exported?(Zoi, fun, length(args) + 1) or
@@ -282,6 +386,16 @@ defmodule Sigil.Schema do
         _ -> nil
       end
     end
+
+    defp strip_schema_calls(ast) do
+      Macro.prewalk(ast, fn
+        {{:., _meta, [_module_ast, :schema]}, _call_meta, []} ->
+          quote(do: Zoi.any())
+
+        other ->
+          other
+      end)
+    end
   end
 
   use Spark.Dsl,
@@ -291,7 +405,13 @@ defmodule Sigil.Schema do
 
   def apply_field_options(schema, opts_map) do
     schema
-    |> apply_refinements(opts_map)
+    |> apply_refinements(opts_map, allow_functions: true)
+    |> apply_allow_nil(opts_map)
+  end
+
+  def apply_field_options_for_types(schema, opts_map) do
+    schema
+    |> apply_refinements(opts_map, allow_functions: false)
     |> apply_allow_nil(opts_map)
   end
 
@@ -311,9 +431,9 @@ defmodule Sigil.Schema do
     end)
   end
 
-  defp apply_refinements(schema, opts_map) do
+  defp apply_refinements(schema, opts_map, allow_functions: allow_functions) do
     update_struct_fields(schema, opts_map, fn type, opts ->
-      apply_refine_runtime(type, Map.get(opts, :refine))
+      apply_refine_runtime(type, Map.get(opts, :refine), allow_functions)
     end)
   end
 
@@ -337,7 +457,7 @@ defmodule Sigil.Schema do
     updated_fields =
       Enum.map(fields, fn {name, type} ->
         opts = Map.get(opts_map, name, %{})
-        type = apply_refine_runtime(type, Map.get(opts, :refine))
+        type = apply_refine_runtime(type, Map.get(opts, :refine), true)
         type = apply_allow_nil_runtime(type, Map.get(opts, :allow_nil))
         {name, type}
       end)
@@ -351,23 +471,28 @@ defmodule Sigil.Schema do
 
   defp apply_allow_nil_runtime(type, _), do: type
 
-  defp apply_refine_runtime(type, nil), do: type
+  defp apply_refine_runtime(type, nil, _allow_functions), do: type
 
-  defp apply_refine_runtime(type, fun) when is_function(fun, 1) do
+  defp apply_refine_runtime(type, {mod, fun, args}, _allow_functions)
+       when is_atom(mod) and is_atom(fun) and is_list(args) do
+    apply(mod, fun, [type | args])
+  end
+
+  defp apply_refine_runtime(type, fun, true) when is_function(fun, 1) do
     fun.(type)
   end
 
-  defp apply_refine_runtime(type, {fun, args}) when is_atom(fun) and is_list(args) do
-    apply(Zoi, fun, [type | args])
+  defp apply_refine_runtime(type, fun, false) when is_function(fun, 1) do
+    type
   end
 
-  defp apply_refine_runtime(type, refinements) when is_list(refinements) do
+  defp apply_refine_runtime(type, refinements, _allow_functions) when is_list(refinements) do
     Enum.reduce(refinements, type, fn
-      {fun, args}, acc when is_atom(fun) and is_list(args) ->
-        apply(Zoi, fun, [acc | args])
+      {mod, fun, args}, acc when is_atom(mod) and is_atom(fun) and is_list(args) ->
+        apply(mod, fun, [acc | args])
 
-      {fun, arg}, acc when is_atom(fun) ->
-        apply(Zoi, fun, [acc, arg])
+      {mod, fun, arg}, acc when is_atom(mod) and is_atom(fun) ->
+        apply(mod, fun, [acc, arg])
 
       _other, acc ->
         acc

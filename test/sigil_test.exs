@@ -166,6 +166,7 @@ defmodule SigilTest do
       end
     end
 
+
     test "defines a struct with fields" do
       alias SigilTest.UserWithOptions
       assert %UserWithOptions{name: nil, age: nil} = struct(UserWithOptions)
@@ -186,6 +187,49 @@ defmodule SigilTest do
       invalid_data = %{name: "A", age: 30}
 
       assert {:error, _errors} = Sigil.parse(UserWithOptions.schema(), invalid_data)
+    end
+
+    test "refine can change types and typespec reflects it" do
+      debug_info? = Code.get_compiler_option(:debug_info)
+      Code.put_compiler_option(:debug_info, true)
+      on_exit(fn -> Code.put_compiler_option(:debug_info, debug_info?) end)
+
+      module =
+        Module.concat(SigilTest, :"RefinedType#{:erlang.unique_integer([:positive])}")
+
+      [{^module, bin}] =
+        Code.compile_string("""
+      defmodule #{inspect(module)} do
+        use Sigil.Schema
+
+        schema do
+          field :status, :string, refine: {:nullable, []}
+        end
+      end
+      """)
+
+      assert {:ok, struct} = Sigil.parse(module.schema(), %{status: nil})
+      assert Map.get(struct, :status) == nil
+
+      {:ok, {^module, [abstract_code: {:raw_abstract_v1, forms}]}} =
+        :beam_lib.chunks(bin, [:abstract_code])
+
+      type_form =
+        Enum.find_value(forms, fn
+          {:attribute, _, :type, {:t, type_ast, []}} -> type_ast
+          _ -> nil
+        end)
+
+      status_type =
+        type_form
+        |> elem(3)
+        |> Enum.find_value(fn
+          {:type, _, :map_field_exact, [{:atom, _, :status}, status_type]} -> status_type
+          _ -> nil
+        end)
+
+      assert {:type, _, :union, members} = status_type
+      assert Enum.any?(members, fn {:atom, _, nil} -> true; _ -> false end)
     end
   end
 end
